@@ -46,7 +46,7 @@ function dd_admin_page_init() {
 
 // Display the settings page with a form to input tokens
 function dd_settings_page_display() {
-    if( isset( $_POST['dd_token'] ) && isset( $_POST['dd_signature'] ) ) {
+    if( isset( $_POST['dd_token'] ) ) {
         yourls_verify_nonce( 'dd_settings_nonce' );
         
         $has_error = false;
@@ -64,36 +64,22 @@ function dd_settings_page_display() {
             }
         }
 
-        // Handle API Signature token
-        $submitted_signature = strip_tags( trim( $_POST['dd_signature'] ) );
-        $sig_mask = str_repeat('•', 10);
-        
-        if ( $submitted_signature !== $sig_mask ) {
-            yourls_update_option( 'dd_api_signature', $submitted_signature );
-        }
-
         if ( !$has_error ) {
             echo "<p style='color:green; font-weight:bold;'>Settings saved successfully!</p>";
         }
     }
 
     $token = yourls_get_option( 'dd_ipinfo_token', '' );
-    $signature = yourls_get_option( 'dd_api_signature', '' );
     $nonce = yourls_create_nonce( 'dd_settings_nonce' );
     
-    // Mask tokens for display
+    // Mask the token for display
     $display_token = !empty($token) ? str_repeat('•', 14) : '';
-    $display_signature = !empty($signature) ? str_repeat('•', 10) : '';
     
     echo "<main class='sub_wrap'>";
     echo "<h2>Device Details Settings</h2>";
     echo "<form method='post'>";
     echo "<input type='hidden' name='nonce' value='$nonce' />";
     
-    echo "<h3>API Signature</h3>";
-    echo "<p>Enter your YOURLS API signature token. Its required to generate the time-limited signature for AJAX logging and can be found in the 'Tools' page on the sidebar.</p>";
-    echo "<p><label for='dd_signature'><b>API Signature:</b></label> <input type='text' id='dd_signature' name='dd_signature' value='" . $display_signature . "' size='30' /></p>";
-
     echo "<h3>IPinfo Token</h3>";
     echo "<p>Enter your <a href='https://ipinfo.io/' target='_blank'>ipinfo.io</a> API token below. This is used to fetch ISP information and map IP addresses to locations on the stats page. You can get a free token <a href='https://ipinfo.io/signup' target='_blank'>here</a>.</p>";
     echo "<p><label for='dd_token'><b>IPinfo Token:</b></label> <input type='text' id='dd_token' name='dd_token' value='" . $display_token . "' size='30' maxlength='14' /></p>";
@@ -120,13 +106,13 @@ function dd_inject_collector_script( $args ) {
     yourls_log_redirect( $keyword );
     yourls_update_clicks( $keyword );
     
-    // Generate a time-limited signature for the request
-    $secret_token = yourls_get_option( 'dd_api_signature', '' );
-    $timestamp    = time();
-    $time_sig     = md5( $timestamp . $secret_token );
-    
-    // Construct the endpoint with timestamp and temporary signature
-    $endpoint = YOURLS_SITE . '/yourls-api.php?timestamp=' . $timestamp . '&signature=' . $time_sig . '&action=log_device_info&format=json';
+    // Sign the request for this keyword only. This isn't an API signature, so it can't be used for anything else
+    $timestamp = time();
+    $endpoint  = YOURLS_SITE . '/yourls-loader.php?' . http_build_query( [
+        'dd_log'    => $keyword,
+        'timestamp' => $timestamp,
+        'signature' => dd_sign( $keyword, $timestamp ),
+    ] );
     ?>
     
     <noscript><meta http-equiv="refresh" content="0;url=<?php echo htmlspecialchars($target_url); ?>" /></noscript>
@@ -137,7 +123,6 @@ function dd_inject_collector_script( $args ) {
     <script>
     // Gather device information and parse user-agent
     (function() {
-        var keyword   = <?php echo json_encode( $keyword ); ?>;
         var endpoint  = <?php echo json_encode( $endpoint ); ?>;
         var targetUrl = <?php echo json_encode( $target_url ); ?>;
         var trueReferrer = document.referrer || 'direct';
@@ -212,7 +197,6 @@ function dd_inject_collector_script( $args ) {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 body: new URLSearchParams({ 
-                    keyword: keyword, 
                     ref: trueReferrer, 
                     deviceInfo: JSON.stringify(payload) 
                 })
@@ -252,16 +236,46 @@ function dd_inject_collector_script( $args ) {
     die();
 }
 
-// Register the AJAX endpoint to receive the device information
-yourls_add_filter( 'api_action_log_device_info', 'dd_receive_device_info' );
+// Sign a keyword and a time with this site's secret key
+function dd_sign( $keyword, $timestamp ) {
+    return yourls_salt( 'dd_log|' . $keyword . '|' . $timestamp );
+}
 
-function dd_receive_device_info( $return ) {
-    $keyword      = isset( $_POST['keyword'] )    ? yourls_sanitize_keyword( $_POST['keyword'] ) : '';
-    $deviceinfo   = isset( $_POST['deviceInfo'] ) ? $_POST['deviceInfo'] : '{}';
-    $original_ref = isset( $_POST['ref'] )        ? $_POST['ref'] : 'direct';
+// Receive the device information
+yourls_add_action( 'plugins_loaded', 'dd_handle_log_request', 20 );
+function dd_handle_log_request() {
+    if ( !isset( $_GET['dd_log'] ) || $_SERVER['REQUEST_METHOD'] !== 'POST' ) {
+        return;
+    }
+
+    $keyword   = is_string( $_GET['dd_log'] ) ? yourls_sanitize_keyword( $_GET['dd_log'] ) : '';
+    $timestamp = isset( $_GET['timestamp'] ) ? (int) $_GET['timestamp'] : 0;
+    $signature = isset( $_GET['signature'] ) && is_string( $_GET['signature'] ) ? $_GET['signature'] : '';
+
+    // The redirect page sends this within seconds, so five minutes is plenty
+    if ( abs( time() - $timestamp ) > 300 || !hash_equals( dd_sign( $keyword, $timestamp ), $signature ) ) {
+        $result = [ 'statusCode' => 403, 'message' => 'Invalid signature' ];
+    } else {
+        $result = dd_receive_device_info( $keyword );
+    }
+
+    http_response_code( $result['statusCode'] );
+    header( 'Content-Type: application/json' );
+    echo json_encode( $result );
+    die();
+}
+
+function dd_receive_device_info( $keyword ) {
+    $deviceinfo   = isset( $_POST['deviceInfo'] ) && is_string( $_POST['deviceInfo'] ) ? $_POST['deviceInfo'] : '{}';
+    $original_ref = isset( $_POST['ref'] ) && is_string( $_POST['ref'] ) ? $_POST['ref'] : 'direct';
 
     if ( !$keyword ) {
         return [ 'statusCode' => 400, 'message' => 'Missing keyword' ];
+    }
+
+    // A real payload is well under this size
+    if ( strlen( $deviceinfo ) > 4096 ) {
+        $deviceinfo = '{}';
     }
 
     $table = YOURLS_DB_TABLE_LOG;
