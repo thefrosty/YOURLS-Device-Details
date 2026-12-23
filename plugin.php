@@ -294,6 +294,11 @@ function dd_receive_device_info( $return ) {
     }
 }
 
+// Escape a value for HTML. Backslashes go too, because chart labels end up in a JavaScript string
+function dd_escape( $value ) {
+    return is_scalar( $value ) ? htmlspecialchars( str_replace( '\\', '', (string) $value ), ENT_QUOTES, 'UTF-8' ) : '';
+}
+
 // Helper function to get IP information
 function get_ip_info($ip) {
     $token = trim( yourls_get_option( 'dd_ipinfo_token', '' ) );
@@ -373,7 +378,7 @@ function dd_ip_detail_page($shorturl) {
 
             $ip = $query_result->ip_address;
             if (!isset($ip_cache[$ip])) {
-                $ip_cache[$ip] = get_ip_info($ip);
+                $ip_cache[$ip] = array_map('dd_escape', get_ip_info($ip));
             }
             $ip_info = $ip_cache[$ip];
 
@@ -405,8 +410,10 @@ function dd_ip_detail_page($shorturl) {
                 $real_ref = $full_ref;
             }
             
+            // Everything below comes from the visitor or ipinfo.io, so escape it before it goes into the page
             $dev = json_decode($json_str, true);
-            if (!is_array($dev)) $dev = [];
+            $dev = is_array($dev) ? array_map('dd_escape', $dev) : [];
+            $real_ref = dd_escape($real_ref);
 
             // A ghost click never recorded JS metrics so its charts data is parsed client side by UAParser
             $is_ghost = empty($json_str);
@@ -436,7 +443,7 @@ function dd_ip_detail_page($shorturl) {
             
             $city = !empty($ip_info['city']) ? $ip_info['city'] : '';
             $region = !empty($ip_info['region']) ? $ip_info['region'] : '';
-            $country = !empty($query_result->country_code) ? $query_result->country_code : '';
+            $country = !empty($query_result->country_code) ? dd_escape($query_result->country_code) : '';
             $location_info = implode(',<br>', array_filter([$city, $region, $country]));
             
             $isp = '';
@@ -496,8 +503,8 @@ function dd_ip_detail_page($shorturl) {
                 <td>'.$local_time_info.'</td>
                 <td>'.$location_info.'</td>
                 <td>'.$isp.'</td>
-                <td><a href="https://ipinfo.io/'.$query_result->ip_address.'" target="blank">'.$query_result->ip_address.'</a>'.$current_ip_label.'</td>
-                <td style="max-width:300px; word-wrap:break-word; font-size:0.85em;">'.$ua.'</td>
+                <td><a href="https://ipinfo.io/'.rawurlencode($ip).'" target="_blank" rel="noopener">'.dd_escape($ip).'</a>'.$current_ip_label.'</td>
+                <td style="max-width:300px; word-wrap:break-word; font-size:0.85em;">'.dd_escape($ua).'</td>
                 <td>'.$browser_info.'</td>
                 <td>'.$device_info.'</td>
                 <td>'.$real_ref.'</td>
@@ -540,25 +547,26 @@ function dd_ip_detail_page($shorturl) {
 
             // Match the server ucfirst and empty to Unknown rules so categories land in the same buckets
             const norm = v => { v = (v || "").trim(); return v === "" ? "Unknown" : v.charAt(0).toUpperCase() + v.slice(1); };
+            const esc = v => String(v || "").replace(/[&<>"\']/g, c => `&#${c.charCodeAt(0)};`);
             const bump = (obj, key) => { obj[key] = (obj[key] || 0) + 1; };
 
             document.querySelectorAll("tr[data-ghost=\'true\']").forEach(row => {
                 const r = new UAParser(row.dataset.ua).getResult();
-                const format = (n, v) => n ? `${n} ${v || \'\'}`.trim() : \'\';
+                const format = (n, v) => n ? esc(`${n} ${v || \'\'}`.trim()) : \'\';
                 const dt = r.device.type || (/windows|mac|linux|ubuntu|chrome os|fedora/i.test(r.os.name||\'\') ? "desktop" : "");
 
                 const cells = row.querySelectorAll("td");
                 if (cells.length > 7) {
                     cells[6].innerHTML = `${format(r.browser.name, r.browser.version)}<br>${format(r.engine.name, r.engine.version)}`;
-                    const deviceLine = [r.device.vendor, r.device.model, dt].filter(Boolean).join("<br>") || "Unknown";
+                    const deviceLine = [r.device.vendor, r.device.model, dt].filter(Boolean).map(esc).join("<br>") || "Unknown";
                     const osLine = format(r.os.name, r.os.version);
                     cells[7].innerHTML = osLine ? `${deviceLine}<br>${osLine}` : deviceLine;
                 }
 
                 // Fold this ghost click into the tallies using the same fields UAParser fed the table
-                bump(charts.devices_pie,   norm(dt));
-                bump(charts.browsers_pie,  norm(r.browser.name));
-                bump(charts.platforms_pie, norm(r.os.name));
+                bump(charts.devices_pie,   norm(esc(dt)));
+                bump(charts.browsers_pie,  norm(esc(r.browser.name)));
+                bump(charts.platforms_pie, norm(esc(r.os.name)));
                 ghostCount++;
             });
 
