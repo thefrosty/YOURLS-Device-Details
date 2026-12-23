@@ -39,7 +39,6 @@ Firstly, the WhichBrowser dependency has been removed since it was confusing for
 The plugin now uses `UAParser.js` and some custom regex matching to display the same information. <br>
 The incognito detection is much better thanks to Joe12387, and adblock detection is more accurate. <br>
 There is a dedicated settings page where you can input your own [ipinfo.io](https://ipinfo.io) API token. <br> 
-This page is also where you must input your signature token to allow for passwordless API calls. <br> 
 A temporary 302 redirect is sent to help ensure that every click is accounted for. <br> 
 Lastly, there are charts that breakdown the devices, platforms, and browsers for all the clicks. <br> 
 This feature was inspired by [another plugin](https://github.com/AlbertoVargasMoreno/YOURLS-Device-Charts) that was actually inspired from this plugin. <br> 

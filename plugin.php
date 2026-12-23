@@ -46,7 +46,7 @@ function dd_admin_page_init() {
 
 // Display the settings page with a form to input tokens
 function dd_settings_page_display() {
-    if( isset( $_POST['dd_token'] ) && isset( $_POST['dd_signature'] ) ) {
+    if( isset( $_POST['dd_token'] ) ) {
         yourls_verify_nonce( 'dd_settings_nonce' );
         
         $has_error = false;
@@ -64,36 +64,22 @@ function dd_settings_page_display() {
             }
         }
 
-        // Handle API Signature token
-        $submitted_signature = strip_tags( trim( $_POST['dd_signature'] ) );
-        $sig_mask = str_repeat('•', 10);
-        
-        if ( $submitted_signature !== $sig_mask ) {
-            yourls_update_option( 'dd_api_signature', $submitted_signature );
-        }
-
         if ( !$has_error ) {
             echo "<p style='color:green; font-weight:bold;'>Settings saved successfully!</p>";
         }
     }
 
     $token = yourls_get_option( 'dd_ipinfo_token', '' );
-    $signature = yourls_get_option( 'dd_api_signature', '' );
     $nonce = yourls_create_nonce( 'dd_settings_nonce' );
     
-    // Mask tokens for display
+    // Mask the token for display
     $display_token = !empty($token) ? str_repeat('•', 14) : '';
-    $display_signature = !empty($signature) ? str_repeat('•', 10) : '';
     
     echo "<main class='sub_wrap'>";
     echo "<h2>Device Details Settings</h2>";
     echo "<form method='post'>";
     echo "<input type='hidden' name='nonce' value='$nonce' />";
     
-    echo "<h3>API Signature</h3>";
-    echo "<p>Enter your YOURLS API signature token. Its required to generate the time-limited signature for AJAX logging and can be found in the 'Tools' page on the sidebar.</p>";
-    echo "<p><label for='dd_signature'><b>API Signature:</b></label> <input type='text' id='dd_signature' name='dd_signature' value='" . $display_signature . "' size='30' /></p>";
-
     echo "<h3>IPinfo Token</h3>";
     echo "<p>Enter your <a href='https://ipinfo.io/' target='_blank'>ipinfo.io</a> API token below. This is used to fetch ISP information and map IP addresses to locations on the stats page. You can get a free token <a href='https://ipinfo.io/signup' target='_blank'>here</a>.</p>";
     echo "<p><label for='dd_token'><b>IPinfo Token:</b></label> <input type='text' id='dd_token' name='dd_token' value='" . $display_token . "' size='30' maxlength='14' /></p>";
@@ -120,13 +106,13 @@ function dd_inject_collector_script( $args ) {
     yourls_log_redirect( $keyword );
     yourls_update_clicks( $keyword );
     
-    // Generate a time-limited signature for the request
-    $secret_token = yourls_get_option( 'dd_api_signature', '' );
-    $timestamp    = time();
-    $time_sig     = md5( $timestamp . $secret_token );
-    
-    // Construct the endpoint with timestamp and temporary signature
-    $endpoint = YOURLS_SITE . '/yourls-api.php?timestamp=' . $timestamp . '&signature=' . $time_sig . '&action=log_device_info&format=json';
+    // Sign the request for this keyword only. This isn't an API signature, so it can't be used for anything else
+    $timestamp = time();
+    $endpoint  = YOURLS_SITE . '/yourls-loader.php?' . http_build_query( [
+        'dd_log'    => $keyword,
+        'timestamp' => $timestamp,
+        'signature' => dd_sign( $keyword, $timestamp ),
+    ] );
     ?>
     
     <noscript><meta http-equiv="refresh" content="0;url=<?php echo htmlspecialchars($target_url); ?>" /></noscript>
@@ -137,7 +123,6 @@ function dd_inject_collector_script( $args ) {
     <script>
     // Gather device information and parse user-agent
     (function() {
-        var keyword   = <?php echo json_encode( $keyword ); ?>;
         var endpoint  = <?php echo json_encode( $endpoint ); ?>;
         var targetUrl = <?php echo json_encode( $target_url ); ?>;
         var trueReferrer = document.referrer || 'direct';
@@ -212,7 +197,6 @@ function dd_inject_collector_script( $args ) {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 body: new URLSearchParams({ 
-                    keyword: keyword, 
                     ref: trueReferrer, 
                     deviceInfo: JSON.stringify(payload) 
                 })
@@ -252,16 +236,46 @@ function dd_inject_collector_script( $args ) {
     die();
 }
 
-// Register the AJAX endpoint to receive the device information
-yourls_add_filter( 'api_action_log_device_info', 'dd_receive_device_info' );
+// Sign a keyword and a time with this site's secret key
+function dd_sign( $keyword, $timestamp ) {
+    return yourls_salt( 'dd_log|' . $keyword . '|' . $timestamp );
+}
 
-function dd_receive_device_info( $return ) {
-    $keyword      = isset( $_POST['keyword'] )    ? yourls_sanitize_keyword( $_POST['keyword'] ) : '';
-    $deviceinfo   = isset( $_POST['deviceInfo'] ) ? $_POST['deviceInfo'] : '{}';
-    $original_ref = isset( $_POST['ref'] )        ? $_POST['ref'] : 'direct';
+// Receive the device information
+yourls_add_action( 'plugins_loaded', 'dd_handle_log_request', 20 );
+function dd_handle_log_request() {
+    if ( !isset( $_GET['dd_log'] ) || $_SERVER['REQUEST_METHOD'] !== 'POST' ) {
+        return;
+    }
+
+    $keyword   = is_string( $_GET['dd_log'] ) ? yourls_sanitize_keyword( $_GET['dd_log'] ) : '';
+    $timestamp = isset( $_GET['timestamp'] ) ? (int) $_GET['timestamp'] : 0;
+    $signature = isset( $_GET['signature'] ) && is_string( $_GET['signature'] ) ? $_GET['signature'] : '';
+
+    // The redirect page sends this within seconds, so five minutes is plenty
+    if ( abs( time() - $timestamp ) > 300 || !hash_equals( dd_sign( $keyword, $timestamp ), $signature ) ) {
+        $result = [ 'statusCode' => 403, 'message' => 'Invalid signature' ];
+    } else {
+        $result = dd_receive_device_info( $keyword );
+    }
+
+    http_response_code( $result['statusCode'] );
+    header( 'Content-Type: application/json' );
+    echo json_encode( $result );
+    die();
+}
+
+function dd_receive_device_info( $keyword ) {
+    $deviceinfo   = isset( $_POST['deviceInfo'] ) && is_string( $_POST['deviceInfo'] ) ? $_POST['deviceInfo'] : '{}';
+    $original_ref = isset( $_POST['ref'] ) && is_string( $_POST['ref'] ) ? $_POST['ref'] : 'direct';
 
     if ( !$keyword ) {
         return [ 'statusCode' => 400, 'message' => 'Missing keyword' ];
+    }
+
+    // A real payload is well under this size
+    if ( strlen( $deviceinfo ) > 4096 ) {
+        $deviceinfo = '{}';
     }
 
     $table = YOURLS_DB_TABLE_LOG;
@@ -294,6 +308,11 @@ function dd_receive_device_info( $return ) {
     }
 }
 
+// Escape a value for HTML. Backslashes go too, because chart labels end up in a JavaScript string
+function dd_escape( $value ) {
+    return is_scalar( $value ) ? htmlspecialchars( str_replace( '\\', '', (string) $value ), ENT_QUOTES, 'UTF-8' ) : '';
+}
+
 // Helper function to get IP information
 function get_ip_info($ip) {
     $token = trim( yourls_get_option( 'dd_ipinfo_token', '' ) );
@@ -305,7 +324,6 @@ function get_ip_info($ip) {
     $ch = curl_init($url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_TIMEOUT, 3);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); 
     curl_setopt($ch, CURLOPT_REFERER, YOURLS_SITE);
     
     $response = curl_exec($ch);
@@ -373,7 +391,7 @@ function dd_ip_detail_page($shorturl) {
 
             $ip = $query_result->ip_address;
             if (!isset($ip_cache[$ip])) {
-                $ip_cache[$ip] = get_ip_info($ip);
+                $ip_cache[$ip] = array_map('dd_escape', get_ip_info($ip));
             }
             $ip_info = $ip_cache[$ip];
 
@@ -405,8 +423,10 @@ function dd_ip_detail_page($shorturl) {
                 $real_ref = $full_ref;
             }
             
+            // Everything below comes from the visitor or ipinfo.io, so escape it before it goes into the page
             $dev = json_decode($json_str, true);
-            if (!is_array($dev)) $dev = [];
+            $dev = is_array($dev) ? array_map('dd_escape', $dev) : [];
+            $real_ref = dd_escape($real_ref);
 
             // A ghost click never recorded JS metrics so its charts data is parsed client side by UAParser
             $is_ghost = empty($json_str);
@@ -436,7 +456,7 @@ function dd_ip_detail_page($shorturl) {
             
             $city = !empty($ip_info['city']) ? $ip_info['city'] : '';
             $region = !empty($ip_info['region']) ? $ip_info['region'] : '';
-            $country = !empty($query_result->country_code) ? $query_result->country_code : '';
+            $country = !empty($query_result->country_code) ? dd_escape($query_result->country_code) : '';
             $location_info = implode(',<br>', array_filter([$city, $region, $country]));
             
             $isp = '';
@@ -496,8 +516,8 @@ function dd_ip_detail_page($shorturl) {
                 <td>'.$local_time_info.'</td>
                 <td>'.$location_info.'</td>
                 <td>'.$isp.'</td>
-                <td><a href="https://ipinfo.io/'.$query_result->ip_address.'" target="blank">'.$query_result->ip_address.'</a>'.$current_ip_label.'</td>
-                <td style="max-width:300px; word-wrap:break-word; font-size:0.85em;">'.$ua.'</td>
+                <td><a href="https://ipinfo.io/'.rawurlencode($ip).'" target="_blank" rel="noopener">'.dd_escape($ip).'</a>'.$current_ip_label.'</td>
+                <td style="max-width:300px; word-wrap:break-word; font-size:0.85em;">'.dd_escape($ua).'</td>
                 <td>'.$browser_info.'</td>
                 <td>'.$device_info.'</td>
                 <td>'.$real_ref.'</td>
@@ -540,25 +560,26 @@ function dd_ip_detail_page($shorturl) {
 
             // Match the server ucfirst and empty to Unknown rules so categories land in the same buckets
             const norm = v => { v = (v || "").trim(); return v === "" ? "Unknown" : v.charAt(0).toUpperCase() + v.slice(1); };
+            const esc = v => String(v || "").replace(/[&<>"\']/g, c => `&#${c.charCodeAt(0)};`);
             const bump = (obj, key) => { obj[key] = (obj[key] || 0) + 1; };
 
             document.querySelectorAll("tr[data-ghost=\'true\']").forEach(row => {
                 const r = new UAParser(row.dataset.ua).getResult();
-                const format = (n, v) => n ? `${n} ${v || \'\'}`.trim() : \'\';
+                const format = (n, v) => n ? esc(`${n} ${v || \'\'}`.trim()) : \'\';
                 const dt = r.device.type || (/windows|mac|linux|ubuntu|chrome os|fedora/i.test(r.os.name||\'\') ? "desktop" : "");
 
                 const cells = row.querySelectorAll("td");
                 if (cells.length > 7) {
                     cells[6].innerHTML = `${format(r.browser.name, r.browser.version)}<br>${format(r.engine.name, r.engine.version)}`;
-                    const deviceLine = [r.device.vendor, r.device.model, dt].filter(Boolean).join("<br>") || "Unknown";
+                    const deviceLine = [r.device.vendor, r.device.model, dt].filter(Boolean).map(esc).join("<br>") || "Unknown";
                     const osLine = format(r.os.name, r.os.version);
                     cells[7].innerHTML = osLine ? `${deviceLine}<br>${osLine}` : deviceLine;
                 }
 
                 // Fold this ghost click into the tallies using the same fields UAParser fed the table
-                bump(charts.devices_pie,   norm(dt));
-                bump(charts.browsers_pie,  norm(r.browser.name));
-                bump(charts.platforms_pie, norm(r.os.name));
+                bump(charts.devices_pie,   norm(esc(dt)));
+                bump(charts.browsers_pie,  norm(esc(r.browser.name)));
+                bump(charts.platforms_pie, norm(esc(r.os.name)));
                 ghostCount++;
             });
 
